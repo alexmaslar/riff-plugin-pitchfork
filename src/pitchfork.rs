@@ -34,10 +34,54 @@ fn clean_title(title: &str) -> &str {
     }
 }
 
+/// Convert a title into a Pitchfork-style URL slug for matching.
+/// "good kid, m.A.A.d city" → "good-kid-maad-city"
+fn slugify(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            result.push(ch.to_ascii_lowercase());
+        } else if ch == ' ' || ch == '-' {
+            result.push('-');
+        }
+        // All other characters (periods, commas, etc.) are dropped
+    }
+    // Collapse consecutive hyphens
+    let mut collapsed = String::with_capacity(result.len());
+    let mut prev_hyphen = false;
+    for ch in result.chars() {
+        if ch == '-' {
+            if !prev_hyphen {
+                collapsed.push('-');
+            }
+            prev_hyphen = true;
+        } else {
+            collapsed.push(ch);
+            prev_hyphen = false;
+        }
+    }
+    collapsed.trim_matches('-').to_string()
+}
+
 /// Search Pitchfork to find the review URL for an album.
+/// Tries artist+title first, then falls back to artist-only with slug matching.
 fn search_for_review(artist: &str, title: &str) -> Option<String> {
-    let query = format!("{} {}", artist, clean_title(title));
-    let encoded = url_encode(&query);
+    let cleaned = clean_title(title);
+    let title_slug = slugify(cleaned);
+
+    // Try artist+title first (works for most albums)
+    let query = format!("{} {}", artist, cleaned);
+    if let Some(url) = search_and_match(&query, &title_slug) {
+        return Some(url);
+    }
+
+    // Fall back to artist-only (Pitchfork search chokes on some album titles)
+    search_and_match(artist, &title_slug)
+}
+
+/// Search Pitchfork and return the review URL whose slug best matches title_slug.
+fn search_and_match(query: &str, title_slug: &str) -> Option<String> {
+    let encoded = url_encode(query);
     let search_url = format!("https://pitchfork.com/search/?q={}", encoded);
 
     let req = HttpRequest::new(&search_url).with_header("Accept", "text/html");
@@ -47,21 +91,53 @@ fn search_for_review(artist: &str, title: &str) -> Option<String> {
     }
 
     let html = String::from_utf8(resp.body().to_vec()).ok()?;
+    let urls = extract_review_urls(&html);
 
-    // Find the first href="/reviews/albums/XXX/" link (skip the bare "/reviews/albums/" nav link)
+    // Find the URL whose slug contains the title slug
+    urls.into_iter().find(|url| {
+        // Extract slug part after the numeric prefix: "/reviews/albums/17253-good-kid-maad-city/"
+        if let Some(slug_part) = url.split("/reviews/albums/").nth(1) {
+            let slug = slug_part.trim_end_matches('/');
+            // Strip optional numeric prefix (e.g. "17253-")
+            let slug = if let Some(pos) = slug.find('-') {
+                if slug[..pos].chars().all(|c| c.is_ascii_digit()) {
+                    &slug[pos + 1..]
+                } else {
+                    slug
+                }
+            } else {
+                slug
+            };
+            slug.contains(title_slug)
+        } else {
+            false
+        }
+    })
+}
+
+/// Extract all review album URLs from Pitchfork search HTML.
+fn extract_review_urls(html: &str) -> Vec<String> {
     let pattern = "href=\"/reviews/albums/";
+    let mut urls = Vec::new();
     let mut search_from = 0;
 
     loop {
-        let pos = html[search_from..].find(pattern)?;
+        let Some(pos) = html[search_from..].find(pattern) else {
+            break;
+        };
         let abs_pos = search_from + pos;
         let path_start = abs_pos + "href=\"".len();
-        let path_end = html[path_start..].find('"')? + path_start;
+        let Some(end_offset) = html[path_start..].find('"') else {
+            break;
+        };
+        let path_end = path_start + end_offset;
         let path = &html[path_start..path_end];
 
-        // Skip the bare nav link "/reviews/albums/"
         if path != "/reviews/albums/" && path.len() > "/reviews/albums/".len() {
-            return Some(format!("https://pitchfork.com{}", path));
+            let full_url = format!("https://pitchfork.com{}", path);
+            if !urls.contains(&full_url) {
+                urls.push(full_url);
+            }
         }
 
         search_from = path_end;
@@ -70,7 +146,7 @@ fn search_for_review(artist: &str, title: &str) -> Option<String> {
         }
     }
 
-    None
+    urls
 }
 
 /// JSON-LD schema for Pitchfork review pages.
