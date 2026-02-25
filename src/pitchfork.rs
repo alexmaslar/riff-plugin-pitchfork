@@ -26,9 +26,17 @@ pub fn fetch_review(artist: &str, title: &str) -> Option<PitchforkResult> {
     parse_review_page(&review_url, &body)
 }
 
+/// Strip trailing parenthetical suffixes like "(Deluxe Edition)", "(Dolby Atmos)", etc.
+fn clean_title(title: &str) -> &str {
+    match title.rfind('(') {
+        Some(pos) if pos > 0 => title[..pos].trim_end(),
+        _ => title,
+    }
+}
+
 /// Search Pitchfork to find the review URL for an album.
 fn search_for_review(artist: &str, title: &str) -> Option<String> {
-    let query = format!("{} {}", artist, title);
+    let query = format!("{} {}", artist, clean_title(title));
     let encoded = url_encode(&query);
     let search_url = format!("https://pitchfork.com/search/?q={}", encoded);
 
